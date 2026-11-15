@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#09090b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ClipDrop" />
+  <title>ClipDrop — Local Clipboard Relay</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="glass-panel header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
+            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">ClipDrop</h1>
+          <p class="brand-subtitle">Local-first Tailscale relay</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div id="sse-badge" class="status-badge status-connecting" role="status" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="sse-label">Connecting...</span>
+        </div>
+
+        <label class="sr-only" for="device-select">Current device</label>
+        <select id="device-select" class="device-select" title="Select active device">
+          <option value="Windows 11 PC">Windows 11 PC</option>
+          <option value="Mini PC">Mini PC</option>
+          <option value="iPhone 14 Pro Max">iPhone 14 Pro Max</option>
+          <option value="Android Phone">Android Phone</option>
+        </select>
+      </div>
+    </header>
+
+    <section class="glass-panel composer" aria-label="New clip composer">
+      <div class="composer-top">
+        <textarea
+          id="clip-input"
+          class="clip-textarea"
+          rows="3"
+          maxlength="20000"
+          placeholder="Paste text, OTP code, URL, or press Ctrl+V to drop a screenshot..."
+          aria-label="Clip content"
+        ></textarea>
+        <div id="live-detection" class="live-detection hidden"></div>
+      </div>
+
+      <div id="staged-image-wrap" class="staged-image-wrap hidden">
+        <img id="staged-image-preview" class="staged-image-preview" alt="Staged screenshot preview" />
+        <button id="remove-image-btn" type="button" class="btn btn-ghost btn-sm">Remove Image</button>
+      </div>
+
+      <div class="composer-footer">
+        <div class="ttl-group" role="group" aria-label="Expiration time">
+          <button type="button" class="pill-btn" data-ttl="15">15m OTP</button>
+          <button type="button" class="pill-btn active" data-ttl="1440">24h</button>
+          <button type="button" class="pill-btn" data-ttl="0">Pin</button>
+        </div>
+
+        <div class="composer-actions">
+          <button id="paste-btn" type="button" class="btn btn-secondary">One-Tap Paste</button>
+          <label class="btn btn-secondary file-btn">
+            Image
+            <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="sr-only" />
+          </label>
+          <button id="drop-btn" type="button" class="btn btn-primary" title="Ctrl+Enter">Drop Clip</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="toolbar" aria-label="Filter and search clips">
+      <div class="filter-pills" role="tablist" aria-label="Clip filters">
+        <button type="button" class="pill-btn active" data-filter="all" role="tab" aria-selected="true">All</button>
+        <button type="button" class="pill-btn" data-filter="otp" role="tab" aria-selected="false">OTPs</button>
+        <button type="button" class="pill-btn" data-filter="url" role="tab" aria-selected="false">Links</button>
+        <button type="button" class="pill-btn" data-filter="pinned" role="tab" aria-selected="false">Pinned</button>
+      </div>
+
+      <div class="toolbar-right">
+        <input
+          id="search-input"
+          type="search"
+          class="search-input"
+          placeholder="Search clips or devices..."
+          aria-label="Search clips"
+        />
+        <button id="sweep-btn" type="button" class="btn btn-danger-ghost">Sweep Unpinned</button>
+      </div>
+    </section>
+
+    <main id="clips-grid" class="clips-grid" aria-live="polite">
+      <div class="empty-state glass-panel">
+        <p class="empty-title">No clips yet</p>
+        <p class="empty-desc">Paste text, a verification code, or a screenshot above to sync across your devices.</p>
+      </div>
+    </main>
+  </div>
+
+  <!-- QR Handoff Modal -->
+  <div id="qr-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+    <div class="glass-panel modal-card">
+      <div class="modal-header">
+        <h2 id="qr-modal-title" class="modal-title">QR Handoff</h2>
+        <button id="qr-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close QR modal">Close</button>
+      </div>
+      <div id="qr-svg-container" class="qr-svg-container"></div>
+      <p id="qr-preview-text" class="qr-preview-text"></p>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
