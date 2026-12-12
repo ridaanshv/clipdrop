@@ -1,10 +1,7 @@
 @echo off
-title ClipDrop Server
+title ClipDrop Server (127.0.0.1:3220)
 cd /d "%~dp0"
-echo Starting ClipDrop on http://127.0.0.1:3220 ...
-echo.
-echo To expose over Tailscale Serve, run:
-echo   tailscale serve --bg --https=8443 http://127.0.0.1:3220
-echo.
+set HOST=127.0.0.1
+set PORT=3220
+echo Starting ClipDrop on http://%HOST%:%PORT% ...
 node server.js
-pause

@@ -3,128 +3,165 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#09090b" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#161b22" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="ClipDrop" />
-  <title>ClipDrop — Local Clipboard Relay</title>
+  <title>ClipDrop: Tailscale Clipboard and OTP Relay</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="bg-glow" aria-hidden="true"></div>
-
   <div class="app-shell">
-    <header class="glass-panel header">
+    <header class="topbar">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
-            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
-          </svg>
-        </div>
+        <img src="/icons/icon-192.png" alt="ClipDrop icon" class="brand-icon" width="36" height="36" />
         <div>
           <h1 class="brand-title">ClipDrop</h1>
-          <p class="brand-subtitle">Local-first Tailscale relay</p>
+          <p class="brand-subtitle">Cross-Device Clipboard, OTP, URL &amp; Screenshot Relay</p>
         </div>
       </div>
-
-      <div class="header-controls">
-        <div id="sse-badge" class="status-badge status-connecting" role="status" aria-live="polite">
-          <span class="status-dot"></span>
-          <span id="sse-label">Connecting...</span>
-        </div>
-
-        <label class="sr-only" for="device-select">Current device</label>
-        <select id="device-select" class="device-select" title="Select active device">
-          <option value="Windows 11 PC">Windows 11 PC</option>
-          <option value="Mini PC">Mini PC</option>
-          <option value="iPhone 14 Pro Max">iPhone 14 Pro Max</option>
-          <option value="Android Phone">Android Phone</option>
-        </select>
+      <div class="status-group">
+        <span id="connectionBadge" class="status-badge status-connecting" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connectionText">Connecting...</span>
+        </span>
+        <button type="button" id="themeToggleBtn" class="theme-btn" aria-label="Switch color theme">Theme: System</button>
       </div>
     </header>
 
-    <section class="glass-panel composer" aria-label="New clip composer">
-      <div class="composer-top">
+    <section class="quick-actions" aria-label="Quick clipboard actions">
+      <button type="button" id="pasteSendBtn" class="action-btn action-primary">Paste &amp; Drop</button>
+      <button type="button" id="copyLatestBtn" class="action-btn action-accent">Copy Latest</button>
+      <div class="file-picker-wrap">
+        <label for="imageFileInput" class="action-btn action-secondary">Screenshot</label>
+        <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="visually-hidden" />
+      </div>
+      <button type="button" id="clearUnpinnedBtn" class="action-btn action-danger">Clear Unpinned</button>
+    </section>
+
+    <section class="composer-card" id="dropZone">
+      <form id="clipForm" novalidate>
+        <div class="composer-header">
+          <label for="clipContent" class="composer-label">Drop Text, OTP, Link, or Screenshot</label>
+          <div class="device-input-wrap">
+            <label for="deviceNameInput" class="visually-hidden">Device Name</label>
+            <input type="text" id="deviceNameInput" class="device-input" maxlength="64" placeholder="Device name" />
+          </div>
+        </div>
         <textarea
-          id="clip-input"
-          class="clip-textarea"
+          id="clipContent"
+          class="composer-textarea"
           rows="3"
-          maxlength="20000"
-          placeholder="Paste text, OTP code, URL, or press Ctrl+V to drop a screenshot..."
-          aria-label="Clip content"
+          placeholder="Type or paste text, OTP, link, or Ctrl+V screenshot..."
+          required
         ></textarea>
-        <div id="live-detection" class="live-detection hidden"></div>
-      </div>
-
-      <div id="staged-image-wrap" class="staged-image-wrap hidden">
-        <img id="staged-image-preview" class="staged-image-preview" alt="Staged screenshot preview" />
-        <button id="remove-image-btn" type="button" class="btn btn-ghost btn-sm">Remove Image</button>
-      </div>
-
-      <div class="composer-footer">
-        <div class="ttl-group" role="group" aria-label="Expiration time">
-          <button type="button" class="pill-btn" data-ttl="15">15m OTP</button>
-          <button type="button" class="pill-btn active" data-ttl="1440">24h</button>
-          <button type="button" class="pill-btn" data-ttl="0">Pin</button>
+        <div class="composer-footer">
+          <label for="clipLabel" class="visually-hidden">Optional clip label</label>
+          <input
+            type="text"
+            id="clipLabel"
+            class="label-input"
+            maxlength="120"
+            placeholder="Optional label (e.g. Bank OTP, Docs link)..."
+          />
+          <div class="composer-buttons">
+            <label for="clipTtl" class="visually-hidden">Clip expiration</label>
+            <select id="clipTtl" class="ttl-select" aria-label="Clip expiration">
+              <option value="auto" selected>Auto (OTP 15m)</option>
+              <option value="600">Expire: 10m</option>
+              <option value="3600">Expire: 1h</option>
+              <option value="86400">Expire: 24h</option>
+              <option value="0">Keep forever</option>
+            </select>
+            <label class="pin-checkbox-label">
+              <input type="checkbox" id="pinOnCreate" />
+              <span>Pin</span>
+            </label>
+            <button type="submit" id="sendClipBtn" class="submit-btn">Send Clip</button>
+          </div>
         </div>
+      </form>
+    </section>
 
-        <div class="composer-actions">
-          <button id="paste-btn" type="button" class="btn btn-secondary">One-Tap Paste</button>
-          <label class="btn btn-secondary file-btn">
-            Image
-            <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="sr-only" />
-          </label>
-          <button id="drop-btn" type="button" class="btn btn-primary" title="Ctrl+Enter">Drop Clip</button>
-        </div>
+    <section class="controls-bar" aria-label="Filter and search clips">
+      <div class="filter-tabs" role="group" aria-label="Filter clips">
+        <button type="button" class="tab-btn active" data-filter="all" aria-pressed="true">All <span id="countAll" class="tab-count">0</span></button>
+        <button type="button" class="tab-btn" data-filter="otp" aria-pressed="false">OTP <span id="countOtp" class="tab-count">0</span></button>
+        <button type="button" class="tab-btn" data-filter="url" aria-pressed="false">Links <span id="countUrl" class="tab-count">0</span></button>
+        <button type="button" class="tab-btn" data-filter="image" aria-pressed="false">Images <span id="countImage" class="tab-count">0</span></button>
+        <button type="button" class="tab-btn" data-filter="pinned" aria-pressed="false">Pinned <span id="countPinned" class="tab-count">0</span></button>
+      </div>
+      <div class="search-wrap">
+        <label for="searchInput" class="visually-hidden">Search clips</label>
+        <input type="search" id="searchInput" class="search-input" placeholder="Search clips, OTPs, links, devices..." />
       </div>
     </section>
 
-    <section class="toolbar" aria-label="Filter and search clips">
-      <div class="filter-pills" role="tablist" aria-label="Clip filters">
-        <button type="button" class="pill-btn active" data-filter="all" role="tab" aria-selected="true">All</button>
-        <button type="button" class="pill-btn" data-filter="otp" role="tab" aria-selected="false">OTPs</button>
-        <button type="button" class="pill-btn" data-filter="url" role="tab" aria-selected="false">Links</button>
-        <button type="button" class="pill-btn" data-filter="pinned" role="tab" aria-selected="false">Pinned</button>
+    <main class="clips-region">
+      <div id="loadingState" class="state-card" role="status">
+        <p class="state-title">Loading clips...</p>
+        <p class="state-subtitle">Fetching saved clips from the local server.</p>
       </div>
 
-      <div class="toolbar-right">
-        <input
-          id="search-input"
-          type="search"
-          class="search-input"
-          placeholder="Search clips or devices..."
-          aria-label="Search clips"
-        />
-        <button id="sweep-btn" type="button" class="btn btn-danger-ghost">Sweep Unpinned</button>
+      <div id="errorState" class="state-card state-card-error hidden" role="alert">
+        <p id="errorStateTitle" class="state-title">Could not load clips</p>
+        <p id="errorStateMessage" class="state-subtitle">Check that the local server is running and try again.</p>
+        <button type="button" id="retryLoadBtn" class="card-btn card-btn-primary">Retry</button>
       </div>
-    </section>
 
-    <main id="clips-grid" class="clips-grid" aria-live="polite">
-      <div class="empty-state glass-panel">
-        <p class="empty-title">No clips yet</p>
-        <p class="empty-desc">Paste text, a verification code, or a screenshot above to sync across your devices.</p>
+      <div id="clipsContainer" class="clips-list" aria-live="polite"></div>
+
+      <div id="emptyState" class="state-card hidden">
+        <p id="emptyStateTitle" class="state-title">No clips yet</p>
+        <p id="emptyStateSubtitle" class="state-subtitle">Paste text, an OTP code, a URL, or a screenshot above to sync across your Tailscale devices.</p>
+        <button type="button" id="clearFiltersBtn" class="card-btn hidden">Clear filters</button>
       </div>
     </main>
   </div>
 
-  <!-- QR Handoff Modal -->
-  <div id="qr-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
-    <div class="glass-panel modal-card">
-      <div class="modal-header">
-        <h2 id="qr-modal-title" class="modal-title">QR Handoff</h2>
-        <button id="qr-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close QR modal">Close</button>
-      </div>
-      <div id="qr-svg-container" class="qr-svg-container"></div>
-      <p id="qr-preview-text" class="qr-preview-text"></p>
+  <dialog id="clearConfirmDialog" class="modal-dialog" aria-labelledby="clearConfirmTitle">
+    <h1 id="clearConfirmTitle" class="dialog-title">Clear unpinned clips?</h1>
+    <p id="clearConfirmText" class="dialog-body">Unpinned clips will be permanently removed.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="card-btn" autofocus>Cancel</button>
+      <button type="submit" value="confirm" class="card-btn card-btn-danger">Clear Unpinned</button>
+    </form>
+  </dialog>
+
+  <dialog id="imageLightbox" class="modal-dialog lightbox-dialog" closedby="any" aria-labelledby="lightboxTitle">
+    <div class="lightbox-header">
+      <h1 id="lightboxTitle" class="dialog-title">Screenshot preview</h1>
+      <form method="dialog">
+        <button type="submit" value="close" class="card-btn" autofocus>Close</button>
+      </form>
     </div>
-  </div>
+    <div class="lightbox-media">
+      <img id="lightboxImg" class="lightbox-img" src="" alt="" />
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="lightboxCopyBtn" class="card-btn card-btn-primary">Copy Image</button>
+      <a id="lightboxDownloadLink" class="card-btn" href="#" download="clipdrop.png">Download Image</a>
+    </div>
+  </dialog>
 
-  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <dialog id="authDialog" class="modal-dialog" aria-labelledby="authDialogTitle">
+    <h1 id="authDialogTitle" class="dialog-title">Sign in to ClipDrop</h1>
+    <p class="dialog-body">Enter the server access token to sync clips on this device.</p>
+    <form id="authForm" class="auth-form">
+      <label for="authTokenInput" class="visually-hidden">Access token</label>
+      <input type="password" id="authTokenInput" class="label-input" autocomplete="current-password" placeholder="Access token" required />
+      <p id="authErrorText" class="auth-error hidden" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="submit" class="card-btn card-btn-primary">Unlock</button>
+      </div>
+    </form>
+  </dialog>
 
-  <script src="/app.js"></script>
+  <div id="toastContainer" class="toast-container" role="status" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
 </body>
 </html>

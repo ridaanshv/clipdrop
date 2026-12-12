@@ -1,14 +1,17 @@
 {
   "name": "clipdrop",
   "version": "1.0.0",
-  "description": "Local-first, self-hosted PWA for cross-device clipboard, OTP, URL, and screenshot relay",
+  "description": "Local-first Node.js + Express PWA for cross-device clipboard, OTP, URL, and screenshot relay over Tailscale",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "generate-icons": "node scripts/generate-icons.js",
-    "test": "node tests/attack-and-integration.test.js"
+    "test": "node --preserve-symlinks --preserve-symlinks-main --test tests/attack-and-integration.test.js",
+    "icons": "node --preserve-symlinks --preserve-symlinks-main scripts/generate-icons.js"
   },
   "dependencies": {
-    "express": "^5.1.0"
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }

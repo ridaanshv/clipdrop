@@ -1,461 +1,644 @@
 'use strict';
 
-const crypto = require('crypto');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { generateIcons } = require('./scripts/generate-icons');
+const {
+  MAX_LABEL_LENGTH,
+  MAX_DEVICE_LENGTH,
+  DEFAULT_MAX_CLIPS,
+  DEFAULT_OTP_TTL_SECONDS,
+  MAX_TTL_SECONDS,
+  isValidUuidV4,
+  sanitizeShortString,
+  extractSafeUrl,
+  extractOtp,
+  verifyImageMagicBytes,
+  mimeToExt,
+  detectClipMetadata,
+  parseMultipartShare
+} = require('./lib/parser');
+const { createClipStore } = require('./lib/storage');
+const {
+  hasForbiddenKeys,
+  securityHeadersMiddleware,
+  sameOriginGuard,
+  createRateLimiter,
+  createTokenAuth
+} = require('./lib/security');
 
-const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const OTP_RE = /(?:^|\s|is|:|-)\b(\d{4,8})\b(?!\d)/i;
-const URL_RE = /^https?:\/\/\S+$/i;
-const IMAGE_DATA_URI_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+const MAX_SSE_CLIENTS = 50;
 
-const MAX_TEXT_LENGTH = 20000;
-const MAX_IMAGE_BYTES = Math.floor(5.5 * 1024 * 1024);
-const MAX_UNPINNED_CLIPS = 50;
-const DEFAULT_TTL_MINUTES = 1440;
-const MAX_TTL_MINUTES = 10080;
-const DEFAULT_RATE_WINDOW_MS = 60000;
-const DEFAULT_RATE_MAX_WRITES = 60;
-
-function isValidUuidV4(id) {
-  return typeof id === 'string' && UUID_V4_RE.test(id);
-}
-
-function extractOtp(text) {
-  if (typeof text !== 'string' || !text) return null;
-  const match = text.match(OTP_RE);
-  return match ? match[1] : null;
-}
-
-function detectSafeUrl(text) {
-  if (typeof text !== 'string' || !text) return false;
-  if (!URL_RE.test(text)) return false;
-  try {
-    const parsed = new URL(text);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
+function parseTtlSeconds(rawTtl) {
+  if (rawTtl === undefined) return { mode: 'auto', seconds: null };
+  if (rawTtl === null || rawTtl === 0) return { mode: 'never', seconds: null };
+  if (typeof rawTtl !== 'number' || !Number.isFinite(rawTtl) || rawTtl < 0 || rawTtl > MAX_TTL_SECONDS) {
+    return { error: `ttlSeconds must be between 1 and ${MAX_TTL_SECONDS}, 0, or null.` };
   }
-}
-
-function sanitizeDevice(device) {
-  if (typeof device !== 'string') return 'Unknown Device';
-  const cleaned = device.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 32);
-  return cleaned || 'Unknown Device';
-}
-
-function createClipStore(dataFile) {
-  const dir = path.dirname(dataFile);
-  fs.mkdirSync(dir, { recursive: true });
-
-  if (!fs.existsSync(dataFile)) {
-    const tmpFile = `${dataFile}.tmp`;
-    fs.writeFileSync(tmpFile, '[]\n', 'utf8');
-    fs.renameSync(tmpFile, dataFile);
-  }
-
-  function readRaw() {
-    try {
-      const content = fs.readFileSync(dataFile, 'utf8');
-      const parsed = JSON.parse(content);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function writeAtomic(clips) {
-    const tmpFile = `${dataFile}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(clips, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmpFile, dataFile);
-  }
-
-  function normalizeAndPrune(clips, now = Date.now()) {
-    const active = clips.filter((c) => {
-      if (!c || typeof c !== 'object') return false;
-      if (c.pinned) return true;
-      if (c.expiresAt === null || c.expiresAt === undefined) return true;
-      return c.expiresAt > now;
-    });
-
-    // Keep all pinned clips, and cap unpinned clips at MAX_UNPINNED_CLIPS (newest first)
-    const pinned = [];
-    const unpinned = [];
-    for (const c of active) {
-      if (c.pinned) {
-        pinned.push(c);
-      } else {
-        unpinned.push(c);
-      }
-    }
-
-    const cappedUnpinned = unpinned.slice(0, MAX_UNPINNED_CLIPS);
-    const merged = [...pinned, ...cappedUnpinned].sort((a, b) => b.createdAt - a.createdAt);
-    return merged;
-  }
-
-  function getClips() {
-    const now = Date.now();
-    const raw = readRaw();
-    const pruned = normalizeAndPrune(raw, now);
-    if (pruned.length !== raw.length) {
-      writeAtomic(pruned);
-    }
-    return pruned;
-  }
-
-  function saveClips(clips) {
-    const pruned = normalizeAndPrune(clips, Date.now());
-    writeAtomic(pruned);
-    return pruned;
-  }
-
-  return {
-    getClips,
-    saveClips
-  };
+  return { mode: 'explicit', seconds: Math.round(rawTtl) };
 }
 
 function createApp(options = {}) {
   const dataFile = options.dataFile || path.join(__dirname, 'data', 'clips.json');
   const publicDir = options.publicDir || path.join(__dirname, 'public');
-  const rateWindowMs = options.rateWindowMs ?? DEFAULT_RATE_WINDOW_MS;
-  const rateMaxWrites = options.rateMaxWrites ?? DEFAULT_RATE_MAX_WRITES;
+  const rateLimitMax = options.rateLimitMax ?? 60;
+  const rateLimitWindowMs = options.rateLimitWindowMs ?? 60 * 1000;
+  const maxClips = options.maxClips ?? DEFAULT_MAX_CLIPS;
+  const defaultOtpTtlSeconds = options.defaultOtpTtlSeconds ?? DEFAULT_OTP_TTL_SECONDS;
+  const expirySweepIntervalMs = options.expirySweepIntervalMs ?? 15000;
+  const authToken = options.authToken !== undefined ? options.authToken : process.env.CLIPDROP_TOKEN || '';
 
-  const store = createClipStore(dataFile);
-  const sseClients = new Set();
-  const writeHits = new Map(); // ip -> number[]
+  const iconsDir = path.join(publicDir, 'icons');
+  if (!fs.existsSync(path.join(iconsDir, 'icon-192.png')) || !fs.existsSync(path.join(iconsDir, 'icon-512.png'))) {
+    try {
+      generateIcons(iconsDir);
+    } catch {
+      // Ignore if read-only in custom test dir.
+    }
+  }
+
+  const store = createClipStore({
+    dataFile,
+    blobsDir: options.blobsDir,
+    maxClips
+  });
 
   const app = express();
   app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
 
-  // Security headers on every response
-  app.use((req, res, next) => {
-    res.setHeader(
-      'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-    );
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    next();
-  });
+  const tokenAuth = createTokenAuth({ token: authToken });
+  const rateLimitWrites = createRateLimiter({ max: rateLimitMax, windowMs: rateLimitWindowMs });
 
-  // Reject null bytes and path traversal sequences in raw URL
-  app.use((req, res, next) => {
-    const rawUrl = req.originalUrl || req.url || '';
-    if (
-      rawUrl.includes('\0') ||
-      /%00/i.test(rawUrl) ||
-      /(^|[\\/])\.\.([\\/]|$)/.test(rawUrl) ||
-      /%2e%2e/i.test(rawUrl)
-    ) {
-      return res.status(400).json({ error: 'Malformed path' });
-    }
-    next();
-  });
+  app.use('/api', sameOriginGuard);
+  app.use('/api', rateLimitWrites);
+  app.use('/api', tokenAuth.requireAuth);
 
-  // Rate limiter for write methods (POST, PATCH, DELETE)
-  app.use('/api', (req, res, next) => {
-    if (req.method !== 'POST' && req.method !== 'PATCH' && req.method !== 'DELETE') {
-      return next();
-    }
-    const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
-    const now = Date.now();
-    const cutoff = now - rateWindowMs;
-    const timestamps = (writeHits.get(ip) || []).filter((ts) => ts > cutoff);
+  app.use(
+    '/api',
+    express.json({
+      limit: '12mb',
+      strict: true
+    })
+  );
 
-    if (timestamps.length >= rateMaxWrites) {
-      writeHits.set(ip, timestamps);
-      res.setHeader('Retry-After', String(Math.ceil(rateWindowMs / 1000)));
-      return res.status(429).json({ error: 'Too many requests' });
-    }
-
-    timestamps.push(now);
-    writeHits.set(ip, timestamps);
-    next();
-  });
-
-  app.use(express.json({ limit: '6mb' }));
-
-  // Handle JSON parse & payload size errors cleanly
   app.use((err, req, res, next) => {
-    if (!err) return next();
-    if (err.type === 'entity.too.large' || err.status === 413) {
-      return res.status(413).json({ error: 'Payload too large' });
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Payload too large. Maximum request size is 12 MB.' });
     }
-    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-      return res.status(400).json({ error: 'Invalid JSON payload' });
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({ error: 'Malformed JSON payload.' });
     }
-    return res.status(err.status || 500).json({ error: 'Internal server error' });
+    next(err);
   });
 
-  function broadcastClips(clips) {
-    const payload = `data: ${JSON.stringify(clips)}\n\n`;
+  const sseClients = new Set();
+
+  function broadcastSse(event, data) {
+    const message = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of sseClients) {
       try {
-        client.write(payload);
+        client.write(message);
       } catch {
         sseClients.delete(client);
       }
     }
   }
 
-  // API Routes
+  async function sweepExpiredClips() {
+    const expiredIds = await store.pruneExpired();
+    for (const id of expiredIds) {
+      broadcastSse('clip:deleted', { id, reason: 'expired' });
+    }
+    return expiredIds;
+  }
+
+  const expiryTimer =
+    expirySweepIntervalMs > 0
+      ? setInterval(() => {
+          sweepExpiredClips().catch(() => {});
+        }, expirySweepIntervalMs)
+      : null;
+  if (expiryTimer && typeof expiryTimer.unref === 'function') {
+    expiryTimer.unref();
+  }
+
   app.get('/api/health', (req, res) => {
-    const clips = store.getClips();
-    res.json({
-      ok: true,
+    res.status(200).json({
+      status: 'ok',
+      service: 'clipdrop',
       uptime: Math.floor(process.uptime()),
-      count: clips.length
+      count: store.getCount(),
+      sseClients: sseClients.size,
+      authEnabled: tokenAuth.isEnabled,
+      timestamp: new Date().toISOString()
     });
   });
 
-  app.get('/api/clips', (req, res) => {
-    const clips = store.getClips();
-    res.json(clips);
+  app.get('/api/auth/status', (req, res) => {
+    res.status(200).json({
+      authRequired: tokenAuth.isEnabled,
+      authenticated: tokenAuth.isAuthenticated(req)
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    if (!tokenAuth.isEnabled) {
+      return res.status(200).json({ authenticated: true });
+    }
+    if (!req.body || typeof req.body !== 'object' || hasForbiddenKeys(req.body)) {
+      return res.status(400).json({ error: 'Invalid login payload.' });
+    }
+    const candidate = typeof req.body.token === 'string' ? req.body.token : '';
+    if (!tokenAuth.matchesToken(candidate)) {
+      return res.status(401).json({ error: 'Invalid access token.' });
+    }
+    tokenAuth.setAuthCookie(req, res);
+    return res.status(200).json({ authenticated: true });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    tokenAuth.clearAuthCookie(res);
+    return res.status(200).json({ authenticated: !tokenAuth.isEnabled });
   });
 
   app.get('/api/stream', (req, res) => {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      return res.status(503).json({ error: 'Too many active stream connections.' });
+    }
 
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+
+    res.write(`event: connected\ndata: ${JSON.stringify({ status: 'connected', count: store.getCount() })}\n\n`);
     sseClients.add(res);
-    const clips = store.getClips();
-    res.write(`data: ${JSON.stringify(clips)}\n\n`);
 
-    const keepAlive = setInterval(() => {
+    const heartbeat = setInterval(() => {
       try {
-        res.write(': ping\n\n');
+        res.write(': heartbeat\n\n');
       } catch {
-        clearInterval(keepAlive);
+        clearInterval(heartbeat);
         sseClients.delete(res);
       }
     }, 25000);
-    keepAlive.unref();
+    if (typeof heartbeat.unref === 'function') {
+      heartbeat.unref();
+    }
 
     req.on('close', () => {
-      clearInterval(keepAlive);
+      clearInterval(heartbeat);
       sseClients.delete(res);
     });
   });
 
-  app.post('/api/clips', (req, res) => {
-    const body = req.body;
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return res.status(400).json({ error: 'Request body must be a JSON object' });
+  app.get('/api/clips', async (req, res) => {
+    await sweepExpiredClips();
+    const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
+    const pinnedFilter = typeof req.query.pinned === 'string' ? req.query.pinned.trim().toLowerCase() : '';
+    const searchQuery = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const compact = req.query.compact === '1' || req.query.compact === 'true';
+
+    let result = store.getAll().slice();
+
+    if (typeFilter && ['text', 'otp', 'url', 'image'].includes(typeFilter)) {
+      result = result.filter((c) => c.type === typeFilter);
+    }
+    if (pinnedFilter === 'true') {
+      result = result.filter((c) => c.pinned === true);
+    }
+    if (searchQuery) {
+      result = result.filter(
+        (c) =>
+          (c.type !== 'image' && c.content.toLowerCase().includes(searchQuery)) ||
+          (c.label && c.label.toLowerCase().includes(searchQuery)) ||
+          (c.device && c.device.toLowerCase().includes(searchQuery)) ||
+          (c.otp && c.otp.toLowerCase().includes(searchQuery)) ||
+          (c.url && c.url.toLowerCase().includes(searchQuery))
+      );
     }
 
-    // Block prototype pollution keys
-    const keys = Object.keys(body);
-    if (keys.some((k) => k === '__proto__' || k === 'constructor' || k === 'prototype')) {
-      return res.status(400).json({ error: 'Forbidden property name in payload' });
-    }
-
-    let text = '';
-    if (body.text !== undefined && body.text !== null) {
-      if (typeof body.text !== 'string') {
-        return res.status(400).json({ error: 'text must be a string' });
-      }
-      text = body.text.trim();
-      if (text.length > MAX_TEXT_LENGTH) {
-        return res.status(400).json({ error: `text exceeds ${MAX_TEXT_LENGTH} character limit` });
-      }
-    }
-
-    let image = null;
-    if (body.image !== undefined && body.image !== null) {
-      if (typeof body.image !== 'string') {
-        return res.status(400).json({ error: 'image must be a string or null' });
-      }
-      if (Buffer.byteLength(body.image, 'utf8') > MAX_IMAGE_BYTES) {
-        return res.status(400).json({ error: 'image exceeds 5.5 MB limit' });
-      }
-      if (!IMAGE_DATA_URI_RE.test(body.image)) {
-        return res.status(400).json({ error: 'image must be a valid png, jpeg, webp, or gif base64 data URI' });
-      }
-      image = body.image;
-    }
-
-    if (!text && !image) {
-      return res.status(400).json({ error: 'Clip must contain non-empty text or an image' });
-    }
-
-    let ttlMinutes = DEFAULT_TTL_MINUTES;
-    if (body.ttlMinutes !== undefined) {
-      if (
-        typeof body.ttlMinutes !== 'number' ||
-        !Number.isInteger(body.ttlMinutes) ||
-        body.ttlMinutes < 0 ||
-        body.ttlMinutes > MAX_TTL_MINUTES
-      ) {
-        return res.status(400).json({ error: 'ttlMinutes must be an integer between 0 and 10080' });
-      }
-      ttlMinutes = body.ttlMinutes;
-    }
-
-    const now = Date.now();
-    const pinned = ttlMinutes === 0;
-    const expiresAt = pinned ? null : now + ttlMinutes * 60 * 1000;
-
-    const clip = {
-      id: crypto.randomUUID(),
-      text,
-      image,
-      otp: extractOtp(text),
-      isUrl: detectSafeUrl(text),
-      pinned,
-      device: sanitizeDevice(body.device),
-      createdAt: now,
-      expiresAt
-    };
-
-    const current = store.getClips();
-    const updated = store.saveClips([clip, ...current]);
-    broadcastClips(updated);
-
-    return res.status(201).json(clip);
+    const serialized = result.map((c) => store.toResponseClip(c, { compact }));
+    res.status(200).json({ clips: serialized, count: serialized.length });
   });
 
-  app.patch('/api/clips/:id/pin', (req, res) => {
+  app.get('/api/clips/latest', async (req, res) => {
+    await sweepExpiredClips();
+    const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
+    const compact = req.query.compact === '1' || req.query.compact === 'true';
+    const all = store.getAll();
+    const pool = typeFilter ? all.filter((c) => c.type === typeFilter) : all;
+    if (pool.length === 0) {
+      return res.status(404).json({ error: 'No clips available.' });
+    }
+    return res.status(200).json({ clip: store.toResponseClip(pool[0], { compact }) });
+  });
+
+  app.get('/api/clips/:id/image', async (req, res) => {
     const { id } = req.params;
     if (!isValidUuidV4(id)) {
-      return res.status(400).json({ error: 'Invalid clip ID format' });
+      return res.status(400).json({ error: 'Invalid clip ID format (expected UUID v4).' });
+    }
+    await sweepExpiredClips();
+    const clip = store.findById(id);
+    if (!clip || clip.type !== 'image') {
+      return res.status(404).json({ error: 'Image clip not found.' });
     }
 
-    const current = store.getClips();
-    const idx = current.findIndex((c) => c.id === id);
-    if (idx === -1) {
-      return res.status(404).json({ error: 'Clip not found' });
+    let imgBuf = clip.blobFile ? await store.readBlob(clip.blobFile) : null;
+    let mime = clip.imageMime || 'image/png';
+    if (!imgBuf && typeof clip.content === 'string' && clip.content.startsWith('data:image/')) {
+      const parsed = detectClipMetadata(clip.content, 'image');
+      if (!parsed.error && parsed.imageBuffer) {
+        imgBuf = parsed.imageBuffer;
+        mime = parsed.imageMime;
+      }
+    }
+    if (!imgBuf) {
+      return res.status(404).json({ error: 'Image data unavailable.' });
     }
 
-    const target = current[idx];
-    const nextPinned = !target.pinned;
-    const updatedClip = {
-      ...target,
-      pinned: nextPinned,
-      expiresAt: nextPinned ? null : Date.now() + 86400000
-    };
-
-    current[idx] = updatedClip;
-    const updatedList = store.saveClips(current);
-    broadcastClips(updatedList);
-
-    return res.json(updatedClip);
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Length', String(imgBuf.length));
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('Content-Disposition', 'inline');
+    return res.status(200).send(imgBuf);
   });
 
-  app.delete('/api/clips/:id', (req, res) => {
+  app.get('/api/clips/:id', async (req, res) => {
     const { id } = req.params;
     if (!isValidUuidV4(id)) {
-      return res.status(400).json({ error: 'Invalid clip ID format' });
+      return res.status(400).json({ error: 'Invalid clip ID format (expected UUID v4).' });
     }
-
-    const current = store.getClips();
-    const next = current.filter((c) => c.id !== id);
-    if (next.length === current.length) {
-      return res.status(404).json({ error: 'Clip not found' });
+    await sweepExpiredClips();
+    const clip = store.findById(id);
+    if (!clip) {
+      return res.status(404).json({ error: 'Clip not found.' });
     }
-
-    const updatedList = store.saveClips(next);
-    broadcastClips(updatedList);
-
-    return res.json({ ok: true, id });
+    const compact = req.query.compact === '1' || req.query.compact === 'true';
+    return res.status(200).json({ clip: store.toResponseClip(clip, { compact }) });
   });
 
-  app.delete('/api/clips', (req, res) => {
-    const scope = req.query.scope;
-    if (scope !== undefined && scope !== 'unpinned') {
-      return res.status(400).json({ error: 'Invalid scope parameter' });
+  async function saveNewClip({ detected, label, device, pinned, ttlSpec }) {
+    const id = crypto.randomUUID();
+    const isPinned = Boolean(pinned);
+    let expiresAt = null;
+    if (!isPinned) {
+      if (ttlSpec.mode === 'explicit' && ttlSpec.seconds > 0) {
+        expiresAt = new Date(Date.now() + ttlSpec.seconds * 1000).toISOString();
+      } else if (ttlSpec.mode === 'auto' && detected.type === 'otp' && defaultOtpTtlSeconds > 0) {
+        expiresAt = new Date(Date.now() + defaultOtpTtlSeconds * 1000).toISOString();
+      }
     }
 
-    const current = store.getClips();
-    const pinnedOnly = current.filter((c) => c.pinned);
-    const removed = current.length - pinnedOnly.length;
+    const baseRecord = {
+      id,
+      type: detected.type,
+      content: detected.type === 'image' ? '' : detected.content,
+      otp: detected.otp,
+      url: detected.url,
+      label,
+      device: device || 'Local Device',
+      pinned: isPinned,
+      expiresAt,
+      createdAt: new Date().toISOString()
+    };
 
-    const updatedList = store.saveClips(pinnedOnly);
-    broadcastClips(updatedList);
+    if (detected.type === 'image') {
+      const blobFile = await store.saveBlob(id, detected.imageExt, detected.imageBuffer);
+      baseRecord.blobFile = blobFile;
+      baseRecord.imageMime = detected.imageMime;
+      baseRecord.imageSize = detected.imageBuffer.length;
+      baseRecord.imageUrl = `/api/clips/${id}/image`;
+    }
 
-    return res.json({ ok: true, removed });
+    const evictedBlobs = store.addFirst(baseRecord);
+    await store.persist();
+    if (evictedBlobs.length > 0) {
+      await Promise.all(evictedBlobs.map((b) => store.deleteBlob(b)));
+    }
+
+    const compactClip = store.toResponseClip(baseRecord, { compact: true });
+    broadcastSse('clip:created', { clip: compactClip });
+
+    return store.toResponseClip(baseRecord, {
+      compact: false,
+      inlineContent: detected.type === 'image' ? detected.content : null
+    });
+  }
+
+  app.post('/api/clips', async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+    if (hasForbiddenKeys(req.body)) {
+      return res.status(400).json({ error: 'Forbidden property keys in request body.' });
+    }
+
+    const { content, type, label, device, pinned, ttlSeconds } = req.body;
+    const detected = detectClipMetadata(content, type);
+    if (detected.error) {
+      return res.status(400).json({ error: detected.error });
+    }
+
+    const cleanLabel = sanitizeShortString(label, MAX_LABEL_LENGTH, '');
+    if (cleanLabel === null) {
+      return res.status(400).json({ error: 'Invalid label value.' });
+    }
+
+    const cleanDevice = sanitizeShortString(device, MAX_DEVICE_LENGTH, '');
+    if (cleanDevice === null) {
+      return res.status(400).json({ error: 'Invalid device value.' });
+    }
+
+    if (pinned !== undefined && typeof pinned !== 'boolean') {
+      return res.status(400).json({ error: 'Invalid pinned value (must be boolean).' });
+    }
+
+    const ttlSpec = parseTtlSeconds(ttlSeconds);
+    if (ttlSpec.error) {
+      return res.status(400).json({ error: ttlSpec.error });
+    }
+
+    const created = await saveNewClip({
+      detected,
+      label: cleanLabel,
+      device: cleanDevice,
+      pinned: Boolean(pinned),
+      ttlSpec
+    });
+
+    return res.status(201).json({ clip: created });
   });
 
-  // Static files (PWA shell)
+  app.patch('/api/clips/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidUuidV4(id)) {
+      return res.status(400).json({ error: 'Invalid clip ID format (expected UUID v4).' });
+    }
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object.' });
+    }
+    if (hasForbiddenKeys(req.body)) {
+      return res.status(400).json({ error: 'Forbidden property keys in request body.' });
+    }
+
+    await sweepExpiredClips();
+    const clip = store.findById(id);
+    if (!clip) {
+      return res.status(404).json({ error: 'Clip not found.' });
+    }
+
+    if (req.body.pinned !== undefined) {
+      if (typeof req.body.pinned !== 'boolean') {
+        return res.status(400).json({ error: 'pinned must be a boolean.' });
+      }
+      clip.pinned = req.body.pinned;
+      if (clip.pinned) {
+        clip.expiresAt = null;
+      }
+    }
+
+    if (req.body.label !== undefined) {
+      const cleanLabel = sanitizeShortString(req.body.label, MAX_LABEL_LENGTH, '');
+      if (cleanLabel === null) {
+        return res.status(400).json({ error: 'Invalid label value.' });
+      }
+      clip.label = cleanLabel;
+    }
+
+    if (req.body.ttlSeconds !== undefined) {
+      const ttlSpec = parseTtlSeconds(req.body.ttlSeconds);
+      if (ttlSpec.error) {
+        return res.status(400).json({ error: ttlSpec.error });
+      }
+      if (!clip.pinned) {
+        clip.expiresAt =
+          ttlSpec.mode === 'explicit' && ttlSpec.seconds > 0
+            ? new Date(Date.now() + ttlSpec.seconds * 1000).toISOString()
+            : null;
+      }
+    }
+
+    await store.persist();
+    const compactClip = store.toResponseClip(clip, { compact: true });
+    broadcastSse('clip:updated', { clip: compactClip });
+    return res.status(200).json({ clip: compactClip });
+  });
+
+  app.delete('/api/clips/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidUuidV4(id)) {
+      return res.status(400).json({ error: 'Invalid clip ID format (expected UUID v4).' });
+    }
+    const index = store.findIndexById(id);
+    if (index === -1) {
+      return res.status(404).json({ error: 'Clip not found.' });
+    }
+    const removed = store.removeAt(index);
+    await store.persist();
+    if (removed.blobFile) {
+      await store.deleteBlob(removed.blobFile);
+    }
+    broadcastSse('clip:deleted', { id: removed.id });
+    return res.status(200).json({ deleted: true, id: removed.id });
+  });
+
+  app.delete('/api/clips', async (req, res) => {
+    const clearAll = req.query.all === 'true';
+    const current = store.getAll();
+    const beforeCount = current.length;
+    const blobsToDelete = [];
+
+    if (clearAll) {
+      for (const c of current) {
+        if (c.blobFile) blobsToDelete.push(c.blobFile);
+      }
+      store.setAll([]);
+    } else {
+      const kept = [];
+      for (const c of current) {
+        if (c.pinned) {
+          kept.push(c);
+        } else if (c.blobFile) {
+          blobsToDelete.push(c.blobFile);
+        }
+      }
+      store.setAll(kept);
+    }
+
+    const remainingCount = store.getCount();
+    const removedCount = beforeCount - remainingCount;
+    await store.persist();
+    if (blobsToDelete.length > 0) {
+      await Promise.all(blobsToDelete.map((b) => store.deleteBlob(b)));
+    }
+    broadcastSse('clip:cleared', { removedCount, remainingCount });
+    return res.status(200).json({ cleared: true, removedCount, remainingCount });
+  });
+
+  app.post(
+    '/share',
+    sameOriginGuard,
+    rateLimitWrites,
+    express.raw({
+      type: ['multipart/form-data', 'application/x-www-form-urlencoded'],
+      limit: '10mb'
+    }),
+    async (req, res) => {
+      if (tokenAuth.isEnabled && !tokenAuth.isAuthenticated(req)) {
+        return res.redirect(303, '/?auth=required');
+      }
+
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      let fields = {};
+      let file = null;
+
+      if (contentType.includes('multipart/form-data') && Buffer.isBuffer(req.body)) {
+        ({ fields, file } = parseMultipartShare(req.body, req.headers['content-type']));
+      } else if (contentType.includes('application/x-www-form-urlencoded') && Buffer.isBuffer(req.body)) {
+        const params = new URLSearchParams(req.body.toString('utf8'));
+        for (const [k, v] of params.entries()) {
+          fields[k] = v;
+        }
+      }
+
+      let detected = null;
+      let cleanLabel = sanitizeShortString(fields.title, MAX_LABEL_LENGTH, '') || '';
+
+      if (file && file.buffer && file.buffer.length > 0) {
+        const normalizedMime = file.mime === 'image/jpg' ? 'image/jpeg' : file.mime;
+        if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(normalizedMime)) {
+          return res.redirect(303, '/?shared=error');
+        }
+        if (!verifyImageMagicBytes(file.buffer, normalizedMime)) {
+          return res.redirect(303, '/?shared=error');
+        }
+        detected = {
+          type: 'image',
+          content: '',
+          imageBuffer: file.buffer,
+          imageMime: normalizedMime,
+          imageExt: mimeToExt(normalizedMime),
+          otp: null,
+          url: null
+        };
+        if (!cleanLabel) {
+          cleanLabel = sanitizeShortString(file.filename, MAX_LABEL_LENGTH, '') || 'Shared image';
+        }
+      } else {
+        const parts = [fields.url, fields.text, fields.title]
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter(Boolean);
+        const deduped = [...new Set(parts)].join('\n');
+        if (!deduped) {
+          return res.redirect(303, '/?shared=error');
+        }
+        detected = detectClipMetadata(deduped);
+        if (detected.error) {
+          return res.redirect(303, '/?shared=error');
+        }
+        if (fields.title && fields.title !== deduped && !cleanLabel) {
+          cleanLabel = sanitizeShortString(fields.title, MAX_LABEL_LENGTH, '') || '';
+        }
+      }
+
+      await saveNewClip({
+        detected,
+        label: cleanLabel,
+        device: 'Mobile Share',
+        pinned: false,
+        ttlSpec: { mode: 'auto', seconds: null }
+      });
+
+      return res.redirect(303, '/?shared=1');
+    }
+  );
+
+  app.use('/api', (req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   app.use(
     express.static(publicDir, {
-      dotfiles: 'ignore',
-      index: 'index.html',
+      etag: true,
+      maxAge: 0,
       setHeaders: (res, filePath) => {
-        if (filePath.endsWith('manifest.json')) {
-          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-        } else if (filePath.endsWith('sw.js')) {
-          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        if (filePath.endsWith('sw.js') || filePath.endsWith('manifest.json')) {
           res.setHeader('Cache-Control', 'no-cache');
         }
       }
     })
   );
 
-  // 404 fallback for unknown API or static routes
-  app.use((req, res) => {
-    res.status(404).json({ error: 'Not found' });
+  app.get('/', (req, res) => {
+    res.sendFile(path.join(publicDir, 'index.html'));
   });
 
-  // Periodic pruning of expired clips
-  const pruneInterval = setInterval(() => {
-    const beforeCount = sseClients.size;
-    if (beforeCount === 0) {
-      store.getClips();
-      return;
-    }
-    const rawBefore = (() => {
-      try {
-        return JSON.parse(fs.readFileSync(dataFile, 'utf8')).length;
-      } catch {
-        return 0;
-      }
-    })();
-    const after = store.getClips();
-    if (after.length !== rawBefore) {
-      broadcastClips(after);
-    }
-  }, 30000);
-  pruneInterval.unref();
+  app.use((req, res) => {
+    res.status(404).json({ error: 'Not found.' });
+  });
 
-  app.locals.stopPruner = () => clearInterval(pruneInterval);
-  app.locals.closeSse = () => {
+  app.closeAllSse = () => {
     for (const client of sseClients) {
       try {
         client.end();
       } catch {
-        // ignore
+        // Ignore closed socket errors.
       }
     }
     sseClients.clear();
   };
 
+  app.stopTimers = () => {
+    if (expiryTimer) {
+      clearInterval(expiryTimer);
+    }
+  };
+
+  app.flushStorage = () => store.flush();
+
   return app;
 }
 
-function startServer(options = {}) {
-  const host = options.host || process.env.BIND_HOST || '127.0.0.1';
-  const port = options.port !== undefined ? options.port : Number(process.env.PORT) || 3220;
+function startServer(port = Number(process.env.PORT) || 3220, host = process.env.HOST || '127.0.0.1', options = {}) {
   const app = createApp(options);
-
   return new Promise((resolve, reject) => {
     const server = app.listen(port, host, () => {
-      resolve({ app, server, host, port: server.address().port });
+      resolve({ app, server, port: server.address().port, host });
     });
     server.on('error', reject);
   });
 }
 
 if (require.main === module) {
-  startServer()
-    .then(({ host, port }) => {
-      console.log(`ClipDrop listening on http://${host}:${port}`);
+  const port = Number(process.env.PORT) || 3220;
+  const host = process.env.HOST || '127.0.0.1';
+  startServer(port, host)
+    .then(({ app, server, port: boundPort, host: boundHost }) => {
+      console.log(`ClipDrop listening on http://${boundHost}:${boundPort}`);
+      let shuttingDown = false;
+      const shutdown = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        app.stopTimers();
+        app.closeAllSse();
+        server.close(async () => {
+          await app.flushStorage();
+          process.exit(0);
+        });
+        setTimeout(async () => {
+          await app.flushStorage();
+          process.exit(0);
+        }, 3000).unref();
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
     })
     .catch((err) => {
       console.error('Failed to start ClipDrop:', err);
@@ -466,7 +649,8 @@ if (require.main === module) {
 module.exports = {
   createApp,
   startServer,
+  detectClipMetadata,
   extractOtp,
-  detectSafeUrl,
+  extractSafeUrl,
   isValidUuidV4
 };

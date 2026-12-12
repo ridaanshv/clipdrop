@@ -1,6 +1,9 @@
+'use strict';
+
 const CACHE_NAME = 'clipdrop-shell-v1';
 const SHELL_ASSETS = [
   '/',
+  '/index.html',
   '/styles.css',
   '/app.js',
   '/manifest.json',
@@ -10,48 +13,51 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        keys.map((key) => {
+          if (key !== CACHE_NAME) {
+            return caches.delete(key);
+          }
+          return null;
+        })
       )
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
+  const { request } = event;
+  const url = new URL(request.url);
 
-  // Bypass /api/* requests so SSE and mutations always hit the live server
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // Never cache API calls or SSE streams.
   if (url.pathname.startsWith('/api/')) {
     return;
   }
 
-  if (event.request.method !== 'GET') {
+  if (request.method !== 'GET') {
     return;
   }
 
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) {
-        // Stale-while-revalidate for app shell
-        fetch(event.request)
-          .then((fresh) => {
-            if (fresh && fresh.ok) {
-              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, fresh));
-            }
-          })
-          .catch(() => {});
-        return cached;
-      }
-      return fetch(event.request);
-    })
+    fetch(request)
+      .then((response) => {
+        if (response && response.status === 200 && response.type === 'basic') {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+        }
+        return response;
+      })
+      .catch(() => caches.match(request).then((cached) => cached || caches.match('/index.html')))
   );
 });

@@ -1,13 +1,34 @@
 {
-  "name": "ClipDrop",
+  "name": "ClipDrop: Tailscale Clipboard and OTP Relay",
   "short_name": "ClipDrop",
-  "description": "Local-first cross-device clipboard, OTP, URL, and screenshot relay",
+  "description": "Local-first cross-device clipboard, OTP, URL, and screenshot relay over Tailscale",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#161b22",
   "orientation": "any",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "image",
+          "accept": [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif"
+          ]
+        }
+      ]
+    }
+  },
   "icons": [
     {
       "src": "/icons/icon-192.png",
